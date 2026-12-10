@@ -187,11 +187,14 @@ func TestRS256SignerJWKSAndSecurityRejections(t *testing.T) {
 		t.Fatalf("expected ErrInvalidAlgorithm for alg=none, got %v", err)
 	}
 
-	hs, _ := powersync.NewHS256Signer([]byte("some-secret"), powersync.SignerConfig{
+	hs, err := powersync.NewHS256Signer([]byte("some-secret-that-is-at-least-32b"), powersync.SignerConfig{
 		KeyID:    "rsa-2026-12",
 		Audience: []string{"powersync"},
 		Now:      func() time.Time { return fixedNow },
 	})
+	if err != nil {
+		t.Fatalf("NewHS256Signer: %v", err)
+	}
 	hsTok, _ := hs.Mint("user_rsa")
 	if _, err := signer.Verify(hsTok.Token); !errors.Is(err, powersync.ErrInvalidAlgorithm) {
 		t.Fatalf("expected ErrInvalidAlgorithm on HS256->RS256 confusion, got %v", err)
@@ -219,10 +222,13 @@ func TestRS256SignerJWKSAndSecurityRejections(t *testing.T) {
 func TestTokenHandlerAuthAndBeforeMintHook(t *testing.T) {
 	t.Parallel()
 
-	signer, _ := powersync.NewHS256Signer([]byte("token-handler-secret"), powersync.SignerConfig{
+	signer, err := powersync.NewHS256Signer([]byte("token-handler-secret-32-bytes-ok"), powersync.SignerConfig{
 		Audience: []string{"zts-powersync"},
 		Endpoint: "https://sync.test",
 	})
+	if err != nil {
+		t.Fatalf("NewHS256Signer: %v", err)
+	}
 	handler := powersync.TokenHandler(powersync.TokenHandlerConfig{
 		Signer: signer,
 		Authenticate: func(_ context.Context, r *http.Request) (powersync.Principal, bool, error) {
@@ -699,7 +705,7 @@ func TestClaimsValidationAndEdgeCases(t *testing.T) {
 	t.Parallel()
 
 	fixedNow := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
-	signer, err := powersync.NewHS256Signer([]byte("secret-key-edges"), powersync.SignerConfig{
+	signer, err := powersync.NewHS256Signer([]byte("secret-key-edges-at-least-32byte"), powersync.SignerConfig{
 		KeyID:     "k",
 		Audience:  []string{"aud-a"},
 		Issuer:    "iss-a",
@@ -803,5 +809,172 @@ func TestCRUDDispatcherGuardsAndQueuedBatchEndpoint(t *testing.T) {
 	rt.APIHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/_batch", strings.NewReader(batchBody)))
 	if rec.Code != http.StatusOK || calls.Load() != 2 {
 		t.Fatalf("_batch failed: code=%d calls=%d body=%s", rec.Code, calls.Load(), rec.Body.String())
+	}
+}
+
+func TestHS256SecretMinimumLengthEnforced(t *testing.T) {
+	t.Parallel()
+
+	validSecret := bytes.Repeat([]byte("a"), powersync.MinHS256SecretBytes)
+	signer, err := powersync.NewHS256Signer(validSecret, powersync.SignerConfig{KeyID: "k-valid"})
+	if err != nil {
+		t.Fatalf("32-byte secret should succeed: %v", err)
+	}
+
+	for _, length := range []int{0, 1, 16, 31} {
+		short := bytes.Repeat([]byte("x"), length)
+		if _, err := powersync.NewHS256Signer(short, powersync.SignerConfig{}); !errors.Is(err, powersync.ErrWeakSigningSecret) {
+			t.Fatalf("NewHS256Signer(len=%d): got %v, want ErrWeakSigningSecret", length, err)
+		}
+		b64Short := base64.RawURLEncoding.EncodeToString(short)
+		if _, err := powersync.NewHS256SignerFromBase64URL(b64Short, powersync.SignerConfig{}); !errors.Is(err, powersync.ErrWeakSigningSecret) {
+			t.Fatalf("NewHS256SignerFromBase64URL(len=%d): got %v, want ErrWeakSigningSecret", length, err)
+		}
+		if err := signer.AddVerificationKey("old", short); !errors.Is(err, powersync.ErrWeakSigningSecret) {
+			t.Fatalf("AddVerificationKey(len=%d): got %v, want ErrWeakSigningSecret", length, err)
+		}
+		if err := signer.AddVerificationKeyWithExpiry("old", short, time.Now().Add(time.Hour)); !errors.Is(err, powersync.ErrWeakSigningSecret) {
+			t.Fatalf("AddVerificationKeyWithExpiry(len=%d): got %v, want ErrWeakSigningSecret", length, err)
+		}
+	}
+
+	if _, err := powersync.NewHS256SignerFromBase64URL(base64.RawURLEncoding.EncodeToString(validSecret), powersync.SignerConfig{}); err != nil {
+		t.Fatalf("32-byte base64url secret should succeed: %v", err)
+	}
+}
+
+func TestRetiredVerificationKeyExpiryAudienceAndReservedParams(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		now = now.Add(d)
+	}
+
+	oldSecret := bytes.Repeat([]byte("1"), 32)
+	newSecret := bytes.Repeat([]byte("2"), 32)
+
+	oldSigner, err := powersync.NewHS256Signer(oldSecret, powersync.SignerConfig{
+		KeyID:    "k-old",
+		Audience: []string{"aud-a", "aud-b"},
+		Issuer:   "https://issuer.example",
+		TTL:      2 * time.Hour,
+		Now:      clock,
+	})
+	if err != nil {
+		t.Fatalf("oldSigner: %v", err)
+	}
+	newSigner, err := powersync.NewHS256Signer(newSecret, powersync.SignerConfig{
+		KeyID:    "k-new",
+		Audience: []string{"aud-b"},
+		Issuer:   "https://issuer.example",
+		TTL:      2 * time.Hour,
+		Now:      clock,
+	})
+	if err != nil {
+		t.Fatalf("newSigner: %v", err)
+	}
+
+	if err := newSigner.AddVerificationKeyWithExpiry("k-old", oldSecret, now.Add(30*time.Minute)); err != nil {
+		t.Fatalf("AddVerificationKeyWithExpiry: %v", err)
+	}
+
+	// Token minted with old key and reserved claim tampering in WithParameters.
+	tok, err := oldSigner.Mint("user_real", powersync.WithParameters(map[string]any{
+		"tenant_id": "t_1",
+		"sub":       "evil",
+		"SUB":       "evil_upper",
+		"aud":       "evil_aud",
+		"Aud":       "evil_mixed",
+		"iss":       "evil_iss",
+		"exp":       9999999999,
+		"iat":       1,
+		"nbf":       1,
+		"jti":       "evil_jti",
+		" ":         "blank",
+	}))
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+
+	// Before expiry: old key verifies and multi-audience array matches "aud-b", reserved claims stripped.
+	claims, err := newSigner.Verify(tok.Token)
+	if err != nil {
+		t.Fatalf("Verify before retired key expiry: %v", err)
+	}
+	if claims.Subject != "user_real" {
+		t.Fatalf("subject overridden: %q", claims.Subject)
+	}
+	if claims.Parameters["tenant_id"] != "t_1" {
+		t.Fatalf("expected tenant_id preserved, got %+v", claims.Parameters)
+	}
+	for _, forbidden := range []string{"sub", "SUB", "aud", "Aud", "iss", "exp", "iat", "nbf", "jti", " "} {
+		if _, leaked := claims.Parameters[forbidden]; leaked {
+			t.Fatalf("reserved claim %q leaked into Parameters: %+v", forbidden, claims.Parameters)
+		}
+	}
+
+	// Missing audience fails closed when verifier requires Audience.
+	noAudSigner, err := powersync.NewHS256Signer(newSecret, powersync.SignerConfig{
+		KeyID:  "k-new",
+		Issuer: "https://issuer.example",
+		Now:    clock,
+	})
+	if err != nil {
+		t.Fatalf("noAudSigner: %v", err)
+	}
+	noAudTok, err := noAudSigner.Mint("user_no_aud")
+	if err != nil {
+		t.Fatalf("Mint noAud: %v", err)
+	}
+	if _, err := newSigner.Verify(noAudTok.Token); !errors.Is(err, powersync.ErrInvalidAudience) {
+		t.Fatalf("missing aud should fail with ErrInvalidAudience, got %v", err)
+	}
+
+	// Advance past retired key expiry (30m) while token itself is still unexpired (2h TTL).
+	advance(31 * time.Minute)
+	_, err = newSigner.Verify(tok.Token)
+	if !errors.Is(err, powersync.ErrKeyExpired) || !errors.Is(err, powersync.ErrUnknownKeyID) {
+		t.Fatalf("expected ErrKeyExpired/ErrUnknownKeyID after retired key expiry, got %v", err)
+	}
+
+	// RS256 rotated public key also honors expiry in Verify and PublicJWKS.
+	priv1, err := powersync.GenerateRS256Key(2048)
+	if err != nil {
+		t.Fatalf("GenerateRS256Key 1: %v", err)
+	}
+	priv2, err := powersync.GenerateRS256Key(2048)
+	if err != nil {
+		t.Fatalf("GenerateRS256Key 2: %v", err)
+	}
+	rsaOld, _ := powersync.NewRS256Signer(priv1, powersync.SignerConfig{KeyID: "rsa-old", TTL: 2 * time.Hour, Now: clock})
+	rsaNew, _ := powersync.NewRS256Signer(priv2, powersync.SignerConfig{KeyID: "rsa-new", TTL: 2 * time.Hour, Now: clock})
+	if err := rsaNew.AddPublicKeyWithExpiry("rsa-old", &priv1.PublicKey, clock().Add(15*time.Minute)); err != nil {
+		t.Fatalf("AddPublicKeyWithExpiry: %v", err)
+	}
+	rsaTok, err := rsaOld.Mint("user_rsa")
+	if err != nil {
+		t.Fatalf("rsaOld.Mint: %v", err)
+	}
+	if len(rsaNew.PublicJWKS().Keys) != 2 {
+		t.Fatalf("expected 2 keys before expiry, got %d", len(rsaNew.PublicJWKS().Keys))
+	}
+	if _, err := rsaNew.Verify(rsaTok.Token); err != nil {
+		t.Fatalf("rsaNew.Verify before expiry: %v", err)
+	}
+	advance(16 * time.Minute)
+	if len(rsaNew.PublicJWKS().Keys) != 1 || rsaNew.PublicJWKS().Keys[0].Kid != "rsa-new" {
+		t.Fatalf("expired rotation key should be excluded from PublicJWKS, got %+v", rsaNew.PublicJWKS().Keys)
+	}
+	if _, err := rsaNew.Verify(rsaTok.Token); !errors.Is(err, powersync.ErrKeyExpired) {
+		t.Fatalf("expected ErrKeyExpired for expired RS256 rotation key, got %v", err)
 	}
 }

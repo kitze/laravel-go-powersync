@@ -18,7 +18,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"maps"
 	"math/big"
 	"net/http"
 	"slices"
@@ -41,6 +40,8 @@ const (
 	DefaultClockSkew = 30 * time.Second
 	// DefaultJWKSCacheControl is the default Cache-Control header on /.well-known/jwks.json.
 	DefaultJWKSCacheControl = "public, max-age=300"
+	// MinHS256SecretBytes is the minimum secret length (256 bits) required for HS256 signing and verification.
+	MinHS256SecretBytes = 32
 )
 
 var (
@@ -52,9 +53,10 @@ var (
 	ErrInvalidAudience   = errors.New("powersync: invalid jwt audience")
 	ErrInvalidIssuer     = errors.New("powersync: invalid jwt issuer")
 	ErrUnknownKeyID      = errors.New("powersync: unknown jwt key id")
+	ErrKeyExpired        = errors.New("powersync: verification key expired")
 	ErrEmptySubject      = errors.New("powersync: subject (sub) is required")
 	ErrNoSigningKey      = errors.New("powersync: signing key is required")
-	ErrWeakSigningSecret = errors.New("powersync: hs256 secret must not be empty")
+	ErrWeakSigningSecret = errors.New("powersync: hs256 secret must be at least 32 bytes")
 )
 
 // Audience represents a JWT "aud" claim that marshals as a single JSON string
@@ -92,7 +94,17 @@ func (a *Audience) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &list); err != nil {
 		return fmt.Errorf("powersync: invalid aud claim: %w", err)
 	}
-	*a = Audience(list)
+	cleaned := make([]string, 0, len(list))
+	for _, entry := range list {
+		if entry != "" {
+			cleaned = append(cleaned, entry)
+		}
+	}
+	if len(cleaned) == 0 {
+		*a = nil
+		return nil
+	}
+	*a = Audience(cleaned)
 	return nil
 }
 
@@ -211,7 +223,7 @@ func WithNotBefore(t time.Time) MintOption {
 }
 
 // WithParameters merges custom top-level claims (token_parameters.* in
-// PowerSync sync rules) into the minted token. Reserved JWT claims are ignored.
+// PowerSync sync rules) into the minted token. Reserved JWT claims are stripped.
 func WithParameters(params map[string]any) MintOption {
 	return func(o *mintOptions) {
 		if len(params) == 0 {
@@ -220,7 +232,12 @@ func WithParameters(params map[string]any) MintOption {
 		if o.parameters == nil {
 			o.parameters = make(map[string]any, len(params))
 		}
-		maps.Copy(o.parameters, params)
+		for k, v := range params {
+			if isReservedJWTClaim(k) {
+				continue
+			}
+			o.parameters[k] = v
+		}
 	}
 }
 
@@ -287,6 +304,11 @@ func (c SignerConfig) normalize() SignerConfig {
 	return out
 }
 
+type hs256VerificationKey struct {
+	secret    []byte
+	expiresAt time.Time
+}
+
 // HS256Signer mints and verifies PowerSync HS256 JWTs using a shared secret.
 // Additional verification secrets can be registered by kid for zero-downtime
 // secret rotation.
@@ -294,24 +316,26 @@ type HS256Signer struct {
 	cfg     SignerConfig
 	secret  []byte
 	mu      sync.RWMutex
-	oldKeys map[string][]byte
+	oldKeys map[string]hs256VerificationKey
 }
 
 // NewHS256Signer constructs an HS256 signer from raw secret bytes.
+// Secrets shorter than MinHS256SecretBytes (32 bytes) are rejected with ErrWeakSigningSecret.
 func NewHS256Signer(secret []byte, cfg SignerConfig) (*HS256Signer, error) {
-	if len(secret) == 0 {
+	if len(secret) < MinHS256SecretBytes {
 		return nil, ErrWeakSigningSecret
 	}
 	cp := append([]byte(nil), secret...)
 	return &HS256Signer{
 		cfg:     cfg.normalize(),
 		secret:  cp,
-		oldKeys: make(map[string][]byte),
+		oldKeys: make(map[string]hs256VerificationKey),
 	}, nil
 }
 
 // NewHS256SignerFromBase64URL decodes a base64url (raw or padded) secret string
 // matching PowerSync service.yaml's PS_JWT_SECRET_B64URL format.
+// Decoded secrets shorter than MinHS256SecretBytes (32 bytes) are rejected with ErrWeakSigningSecret.
 func NewHS256SignerFromBase64URL(encoded string, cfg SignerConfig) (*HS256Signer, error) {
 	trimmed := strings.TrimSpace(encoded)
 	if trimmed == "" {
@@ -325,15 +349,31 @@ func NewHS256SignerFromBase64URL(encoded string, cfg SignerConfig) (*HS256Signer
 }
 
 // AddVerificationKey registers a previous symmetric secret by kid so in-flight
-// tokens remain verifiable during secret rotation.
+// tokens remain verifiable during secret rotation. Secrets shorter than
+// MinHS256SecretBytes (32 bytes) are rejected with ErrWeakSigningSecret.
 func (s *HS256Signer) AddVerificationKey(kid string, secret []byte) error {
+	return s.AddVerificationKeyWithExpiry(kid, secret, time.Time{})
+}
+
+// AddVerificationKeyWithExpiry registers a previous symmetric secret by kid
+// that stops being accepted for verification at or after expiresAt. A zero
+// expiresAt keeps the key valid until removed. Secrets shorter than
+// MinHS256SecretBytes (32 bytes) are rejected with ErrWeakSigningSecret.
+func (s *HS256Signer) AddVerificationKeyWithExpiry(kid string, secret []byte, expiresAt time.Time) error {
 	kid = strings.TrimSpace(kid)
-	if kid == "" || len(secret) == 0 {
+	if kid == "" || len(secret) < MinHS256SecretBytes {
 		return ErrWeakSigningSecret
+	}
+	var exp time.Time
+	if !expiresAt.IsZero() {
+		exp = expiresAt.UTC()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.oldKeys[kid] = append([]byte(nil), secret...)
+	s.oldKeys[kid] = hs256VerificationKey{
+		secret:    append([]byte(nil), secret...),
+		expiresAt: exp,
+	}
 	return nil
 }
 
@@ -396,11 +436,20 @@ func (s *HS256Signer) resolveKey(kid string) ([]byte, error) {
 		return s.secret, nil
 	}
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if old, ok := s.oldKeys[kid]; ok {
-		return old, nil
+	old, ok := s.oldKeys[kid]
+	s.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", ErrUnknownKeyID, kid)
 	}
-	return nil, fmt.Errorf("%w: %q", ErrUnknownKeyID, kid)
+	if !old.expiresAt.IsZero() && !s.cfg.Now().UTC().Before(old.expiresAt) {
+		return nil, fmt.Errorf("%w (%w: %q)", ErrKeyExpired, ErrUnknownKeyID, kid)
+	}
+	return old.secret, nil
+}
+
+type rsaVerificationKey struct {
+	pub       *rsa.PublicKey
+	expiresAt time.Time
 }
 
 // RS256Signer mints and verifies PowerSync RS256 JWTs and publishes RSA public
@@ -409,7 +458,7 @@ type RS256Signer struct {
 	cfg     SignerConfig
 	priv    *rsa.PrivateKey
 	mu      sync.RWMutex
-	pubKeys map[string]*rsa.PublicKey
+	pubKeys map[string]rsaVerificationKey
 	order   []string
 }
 
@@ -422,7 +471,7 @@ func NewRS256Signer(priv *rsa.PrivateKey, cfg SignerConfig) (*RS256Signer, error
 	return &RS256Signer{
 		cfg:     norm,
 		priv:    priv,
-		pubKeys: map[string]*rsa.PublicKey{norm.KeyID: &priv.PublicKey},
+		pubKeys: map[string]rsaVerificationKey{norm.KeyID: {pub: &priv.PublicKey}},
 		order:   []string{norm.KeyID},
 	}, nil
 }
@@ -488,34 +537,48 @@ func ParseRSAPublicKeyPEM(pemBytes []byte) (*rsa.PublicKey, error) {
 // AddPublicKey registers an additional RSA public key (e.g. previous active
 // key during rotation) so it is served in PublicJWKS() and accepted by Verify().
 func (s *RS256Signer) AddPublicKey(kid string, pub *rsa.PublicKey) error {
+	return s.AddPublicKeyWithExpiry(kid, pub, time.Time{})
+}
+
+// AddPublicKeyWithExpiry registers an additional RSA public key that stops
+// being published in PublicJWKS() and accepted by Verify() at or after expiresAt.
+func (s *RS256Signer) AddPublicKeyWithExpiry(kid string, pub *rsa.PublicKey, expiresAt time.Time) error {
 	kid = strings.TrimSpace(kid)
 	if kid == "" || pub == nil {
 		return ErrNoSigningKey
+	}
+	var exp time.Time
+	if !expiresAt.IsZero() {
+		exp = expiresAt.UTC()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, exists := s.pubKeys[kid]; !exists {
 		s.order = append(s.order, kid)
 	}
-	s.pubKeys[kid] = pub
+	s.pubKeys[kid] = rsaVerificationKey{pub: pub, expiresAt: exp}
 	return nil
 }
 
 func (s *RS256Signer) Algorithm() string { return AlgRS256 }
 func (s *RS256Signer) KeyID() string     { return s.cfg.KeyID }
 
-// PublicJWKS returns the RFC 7517 JWKS containing all active and rotation RSA
-// public keys in deterministic insertion order.
+// PublicJWKS returns the RFC 7517 JWKS containing all active and unexpired
+// rotation RSA public keys in deterministic insertion order.
 func (s *RS256Signer) PublicJWKS() JWKS {
+	now := s.cfg.Now().UTC()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	keys := make([]JWK, 0, len(s.order))
 	for _, kid := range s.order {
-		pub := s.pubKeys[kid]
-		if pub == nil {
+		entry := s.pubKeys[kid]
+		if entry.pub == nil {
 			continue
 		}
-		keys = append(keys, rsaPublicKeyToJWK(kid, pub))
+		if !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
+			continue
+		}
+		keys = append(keys, rsaPublicKeyToJWK(kid, entry.pub))
 	}
 	return JWKS{Keys: keys}
 }
@@ -556,15 +619,19 @@ func (s *RS256Signer) Verify(token string) (*Claims, error) {
 }
 
 func (s *RS256Signer) resolvePublicKey(kid string) (*rsa.PublicKey, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	if kid == "" {
 		return &s.priv.PublicKey, nil
 	}
-	if pub, ok := s.pubKeys[kid]; ok {
-		return pub, nil
+	s.mu.RLock()
+	entry, ok := s.pubKeys[kid]
+	s.mu.RUnlock()
+	if !ok || entry.pub == nil {
+		return nil, fmt.Errorf("%w: %q", ErrUnknownKeyID, kid)
 	}
-	return nil, fmt.Errorf("%w: %q", ErrUnknownKeyID, kid)
+	if !entry.expiresAt.IsZero() && !s.cfg.Now().UTC().Before(entry.expiresAt) {
+		return nil, fmt.Errorf("%w (%w: %q)", ErrKeyExpired, ErrUnknownKeyID, kid)
+	}
+	return entry.pub, nil
 }
 
 // JWKSHandler returns an http.Handler serving /.well-known/jwks.json for
@@ -666,6 +733,15 @@ var reservedJWTClaims = map[string]struct{}{
 	"jti": {},
 }
 
+func isReservedJWTClaim(k string) bool {
+	trimmed := strings.TrimSpace(k)
+	if trimmed == "" {
+		return true
+	}
+	_, reserved := reservedJWTClaims[strings.ToLower(trimmed)]
+	return reserved
+}
+
 func buildSigningInput(alg string, cfg SignerConfig, subject string, opts ...MintOption) (string, TokenReply, error) {
 	subject = strings.TrimSpace(subject)
 	if subject == "" {
@@ -700,7 +776,7 @@ func buildSigningInput(alg string, cfg SignerConfig, subject string, opts ...Min
 
 	payload := make(map[string]any, 6+len(mo.parameters))
 	for k, v := range mo.parameters {
-		if _, reserved := reservedJWTClaims[k]; !reserved {
+		if !isReservedJWTClaim(k) {
 			payload[k] = v
 		}
 	}
@@ -836,7 +912,7 @@ func parseAndValidateClaims(payloadBytes []byte, cfg SignerConfig) (*Claims, err
 	}
 
 	for k, v := range raw {
-		if _, reserved := reservedJWTClaims[k]; reserved {
+		if isReservedJWTClaim(k) {
 			continue
 		}
 		var val any
