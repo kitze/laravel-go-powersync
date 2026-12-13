@@ -142,6 +142,7 @@ func DecodeCrudBatch(body []byte) (CrudBatch, error) {
 		Ops           []CrudEntry `json:"ops"`
 		Transactions  []struct {
 			TransactionID *int64      `json:"transaction_id"`
+			TxID          *int64      `json:"tx_id"`
 			Crud          []CrudEntry `json:"crud"`
 			Batch         []CrudEntry `json:"batch"`
 		} `json:"transactions"`
@@ -153,6 +154,27 @@ func DecodeCrudBatch(body []byte) (CrudBatch, error) {
 	if txID == nil {
 		txID = env.TxID
 	}
+
+	collectionCount := 0
+	if env.Batch != nil {
+		collectionCount++
+	}
+	if env.Crud != nil {
+		collectionCount++
+	}
+	if env.Ops != nil {
+		collectionCount++
+	}
+	if env.Transactions != nil {
+		collectionCount++
+	}
+	if collectionCount == 0 {
+		return CrudBatch{}, errors.New("powersync: crud payload missing batch/crud/ops/transactions field")
+	}
+	if collectionCount > 1 {
+		return CrudBatch{}, errors.New("powersync: crud payload must specify only one of batch, crud, ops, or transactions")
+	}
+
 	switch {
 	case env.Batch != nil:
 		return CrudBatch{TransactionID: txID, Batch: env.Batch}, nil
@@ -160,23 +182,33 @@ func DecodeCrudBatch(body []byte) (CrudBatch, error) {
 		return CrudBatch{TransactionID: txID, Batch: env.Crud}, nil
 	case env.Ops != nil:
 		return CrudBatch{TransactionID: txID, Batch: env.Ops}, nil
-	case len(env.Transactions) > 0:
-		var merged []CrudEntry
-		for _, tx := range env.Transactions {
+	default:
+		merged := make([]CrudEntry, 0)
+		for i, tx := range env.Transactions {
+			hasCrud := tx.Crud != nil
+			hasBatch := tx.Batch != nil
+			if !hasCrud && !hasBatch {
+				return CrudBatch{}, fmt.Errorf("powersync: transactions[%d] missing crud or batch field", i)
+			}
+			if hasCrud && hasBatch {
+				return CrudBatch{}, fmt.Errorf("powersync: transactions[%d] must specify only one of crud or batch", i)
+			}
 			items := tx.Crud
-			if len(items) == 0 {
+			if hasBatch {
 				items = tx.Batch
 			}
+			nestedID := tx.TransactionID
+			if nestedID == nil {
+				nestedID = tx.TxID
+			}
 			for _, item := range items {
-				if item.TransactionID == nil && tx.TransactionID != nil {
-					item.TransactionID = tx.TransactionID
+				if item.TransactionID == nil && nestedID != nil {
+					item.TransactionID = nestedID
 				}
 				merged = append(merged, item)
 			}
 		}
 		return CrudBatch{TransactionID: txID, Batch: merged}, nil
-	default:
-		return CrudBatch{}, errors.New("powersync: crud payload missing batch/crud/ops/transactions field")
 	}
 }
 
@@ -334,11 +366,18 @@ func RegisterTable[T any](d *CRUDDispatcher, table string, handlers TypedTableHa
 
 // Apply executes all operations in batch in order, inside TxHook if configured.
 func (d *CRUDDispatcher) Apply(ctx context.Context, principal Principal, batch CrudBatch) (BatchResult, error) {
+	return d.applyWithFallbackTxHook(ctx, principal, batch, nil)
+}
+
+func (d *CRUDDispatcher) applyWithFallbackTxHook(ctx context.Context, principal Principal, batch CrudBatch, fallbackTxHook TxHook) (BatchResult, error) {
 	d.mu.RLock()
 	maxSize := d.maxBatchSize
 	txHook := d.txHook
 	postCommit := d.onCommitted
 	d.mu.RUnlock()
+	if txHook == nil {
+		txHook = fallbackTxHook
+	}
 
 	if maxSize > 0 && len(batch.Batch) > maxSize {
 		return BatchResult{}, NewAPIError(
@@ -350,6 +389,7 @@ func (d *CRUDDispatcher) Apply(ctx context.Context, principal Principal, batch C
 
 	processed := 0
 	run := func(txCtx context.Context) error {
+		processed = 0
 		for idx, entry := range batch.Batch {
 			if err := d.dispatchOne(txCtx, principal, entry); err != nil {
 				var apiErr *APIError
@@ -388,6 +428,7 @@ func (d *CRUDDispatcher) dispatchOne(ctx context.Context, principal Principal, e
 		return NewAPIError(http.StatusBadRequest, "invalid_op", err.Error())
 	}
 	entry.Op = op
+	entry.Table = strings.TrimSpace(entry.Table)
 
 	d.mu.RLock()
 	tableHandlers, ok := d.tables[entry.Table]

@@ -6,6 +6,7 @@
 package powersync
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/hmac"
 	"crypto/rand"
@@ -115,6 +116,8 @@ func (a Audience) Contains(target string) bool {
 
 // Claims holds standard PowerSync JWT claims plus arbitrary top-level custom
 // parameters accessible inside sync-config.yaml via token_parameters.<key>.
+// Numeric values in Parameters are decoded as json.Number so large 64-bit
+// integers preserve exact decimal precision across mint/verify round trips.
 type Claims struct {
 	Subject    string
 	Audience   Audience
@@ -916,9 +919,12 @@ func parseAndValidateClaims(payloadBytes []byte, cfg SignerConfig) (*Claims, err
 			continue
 		}
 		var val any
-		if err := json.Unmarshal(v, &val); err == nil {
-			claims.Parameters[k] = val
+		dec := json.NewDecoder(bytes.NewReader(v))
+		dec.UseNumber()
+		if err := dec.Decode(&val); err != nil {
+			return nil, ErrInvalidToken
 		}
+		claims.Parameters[k] = val
 	}
 	return claims, nil
 }

@@ -1,6 +1,7 @@
 package powersync
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -260,11 +261,22 @@ type ReceiptStore interface {
 type MemoryReceiptStore struct {
 	mu       sync.RWMutex
 	receipts map[string]MutationReceipt
+
+	lockMu   sync.Mutex
+	keyLocks map[string]*receiptKeyLock
+}
+
+type receiptKeyLock struct {
+	ch   chan struct{}
+	refs int
 }
 
 // NewMemoryReceiptStore returns a new MemoryReceiptStore.
 func NewMemoryReceiptStore() *MemoryReceiptStore {
-	return &MemoryReceiptStore{receipts: make(map[string]MutationReceipt)}
+	return &MemoryReceiptStore{
+		receipts: make(map[string]MutationReceipt),
+		keyLocks: make(map[string]*receiptKeyLock),
+	}
 }
 
 func (s *MemoryReceiptStore) Get(_ context.Context, receiptID string) (*MutationReceipt, bool, error) {
@@ -282,10 +294,144 @@ func (s *MemoryReceiptStore) Get(_ context.Context, receiptID string) (*Mutation
 func (s *MemoryReceiptStore) Put(_ context.Context, receipt MutationReceipt) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.receipts == nil {
+		s.receipts = make(map[string]MutationReceipt)
+	}
 	cp := receipt
 	cp.Outcome = append([]byte(nil), receipt.Outcome...)
 	s.receipts[receipt.ID] = cp
 	return nil
+}
+
+func (s *MemoryReceiptStore) commitStaged(staged map[string]MutationReceipt) {
+	if len(staged) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.receipts == nil {
+		s.receipts = make(map[string]MutationReceipt)
+	}
+	for id, receipt := range staged {
+		cp := receipt
+		cp.Outcome = append([]byte(nil), receipt.Outcome...)
+		s.receipts[id] = cp
+	}
+}
+
+func (s *MemoryReceiptStore) lockIDs(ctx context.Context, ids []string) (func(), error) {
+	if len(ids) == 0 {
+		return func() {}, nil
+	}
+	unique := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			unique = append(unique, id)
+		}
+	}
+	if len(unique) == 0 {
+		return func() {}, nil
+	}
+	sort.Strings(unique)
+	dedup := unique[:0]
+	for _, id := range unique {
+		if len(dedup) == 0 || dedup[len(dedup)-1] != id {
+			dedup = append(dedup, id)
+		}
+	}
+
+	acquired := make([]string, 0, len(dedup))
+	for _, id := range dedup {
+		if err := s.lockOne(ctx, id); err != nil {
+			for i := len(acquired) - 1; i >= 0; i-- {
+				s.unlockOne(acquired[i])
+			}
+			return nil, err
+		}
+		acquired = append(acquired, id)
+	}
+	return func() {
+		for i := len(acquired) - 1; i >= 0; i-- {
+			s.unlockOne(acquired[i])
+		}
+	}, nil
+}
+
+func (s *MemoryReceiptStore) lockOne(ctx context.Context, id string) error {
+	s.lockMu.Lock()
+	if s.keyLocks == nil {
+		s.keyLocks = make(map[string]*receiptKeyLock)
+	}
+	entry, ok := s.keyLocks[id]
+	if !ok {
+		entry = &receiptKeyLock{ch: make(chan struct{}, 1)}
+		s.keyLocks[id] = entry
+	}
+	entry.refs++
+	s.lockMu.Unlock()
+
+	select {
+	case entry.ch <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		s.lockMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(s.keyLocks, id)
+		}
+		s.lockMu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func (s *MemoryReceiptStore) unlockOne(id string) {
+	s.lockMu.Lock()
+	entry := s.keyLocks[id]
+	s.lockMu.Unlock()
+	if entry == nil {
+		return
+	}
+	<-entry.ch
+	s.lockMu.Lock()
+	entry.refs--
+	if entry.refs == 0 {
+		delete(s.keyLocks, id)
+	}
+	s.lockMu.Unlock()
+}
+
+type stagedReceiptStore struct {
+	base   *MemoryReceiptStore
+	staged map[string]MutationReceipt
+}
+
+func (s *stagedReceiptStore) Get(ctx context.Context, receiptID string) (*MutationReceipt, bool, error) {
+	if r, ok := s.staged[receiptID]; ok {
+		cp := r
+		cp.Outcome = append([]byte(nil), r.Outcome...)
+		return &cp, true, nil
+	}
+	return s.base.Get(ctx, receiptID)
+}
+
+func (s *stagedReceiptStore) Put(_ context.Context, receipt MutationReceipt) error {
+	cp := receipt
+	cp.Outcome = append([]byte(nil), receipt.Outcome...)
+	s.staged[receipt.ID] = cp
+	return nil
+}
+
+type permanentCallError struct {
+	outcome CallOutcome
+	apiErr  *APIError
+}
+
+func (e *permanentCallError) Error() string {
+	return e.apiErr.Error()
+}
+
+func (e *permanentCallError) Unwrap() error {
+	return e.apiErr
 }
 
 // RouterConfig configures a write-batch & /api/v1/{method} Router.
@@ -463,11 +609,19 @@ func (rt *Router) ServeMethod(w http.ResponseWriter, r *http.Request, methodName
 		return
 	}
 
-	var result any
+	var encoded []byte
 	exec := func(txCtx context.Context) error {
-		var callErr error
-		result, callErr = spec.Handler(txCtx, principal, args)
-		return callErr
+		encoded = nil
+		result, callErr := spec.Handler(txCtx, principal, args)
+		if callErr != nil {
+			return callErr
+		}
+		var marshalErr error
+		encoded, marshalErr = json.Marshal(result)
+		if marshalErr != nil {
+			return fmt.Errorf("powersync: encode method result: %w", marshalErr)
+		}
+		return nil
 	}
 	if rt.cfg.TxHook != nil && spec.Kind == MethodKindMutator {
 		err = rt.cfg.TxHook(r.Context(), exec)
@@ -481,7 +635,7 @@ func (rt *Router) ServeMethod(w http.ResponseWriter, r *http.Request, methodName
 	if rt.cfg.OnMethodCommitted != nil && spec.Kind == MethodKindMutator {
 		rt.cfg.OnMethodCommitted(r.Context(), principal, spec.Name, args)
 	}
-	writeJSON(w, http.StatusOK, result)
+	writeRawJSON(w, http.StatusOK, encoded)
 }
 
 // UploadHandler returns an http.Handler for POST /api/powersync/upload.
@@ -545,7 +699,7 @@ func (rt *Router) ApplyCrudBatch(ctx context.Context, principal Principal, batch
 	if !hasCustomAPICalls && batchHasAPICalls(batch) {
 		return rt.applyMixedBatch(ctx, principal, batch)
 	}
-	return rt.crud.Apply(ctx, principal, batch)
+	return rt.crud.applyWithFallbackTxHook(ctx, principal, batch, rt.cfg.TxHook)
 }
 
 func (rt *Router) applyMixedBatch(ctx context.Context, principal Principal, batch CrudBatch) (BatchResult, error) {
@@ -561,19 +715,57 @@ func (rt *Router) applyMixedBatch(ctx context.Context, principal Principal, batc
 		return BatchResult{}, NewAPIError(http.StatusRequestEntityTooLarge, "batch_too_large", fmt.Sprintf("crud batch exceeds max size %d", maxSize))
 	}
 
+	memStore, isMemStore := rt.cfg.Receipts.(*MemoryReceiptStore)
+	if isMemStore {
+		var receiptIDs []string
+		for _, entry := range batch.Batch {
+			if isAPICallEntry(entry) {
+				if id := strings.TrimSpace(entry.ID); id != "" {
+					receiptIDs = append(receiptIDs, principal.UserID+":"+id)
+				}
+			}
+		}
+		unlock, err := memStore.lockIDs(ctx, receiptIDs)
+		if err != nil {
+			return BatchResult{}, err
+		}
+		defer unlock()
+	}
+
 	processed := 0
 	var committedCalls []QueuedCall
+	var staged *stagedReceiptStore
 	run := func(txCtx context.Context) error {
+		processed = 0
+		committedCalls = committedCalls[:0]
+		store := rt.cfg.Receipts
+		if isMemStore {
+			staged = &stagedReceiptStore{
+				base:   memStore,
+				staged: make(map[string]MutationReceipt),
+			}
+			store = staged
+		}
 		for idx, entry := range batch.Batch {
-			if entry.Table == "api_calls" && entry.Op == OpPut {
+			if isAPICallEntry(entry) {
 				call, err := parseAPICallEntry(entry)
 				if err != nil {
 					return NewAPIError(http.StatusBadRequest, "invalid_api_call", err.Error())
 				}
-				if _, err := rt.invokeQueuedCallInTx(txCtx, principal, call); err != nil {
+				outcome, didCommit, err := rt.executeIdempotentInTx(txCtx, store, principal, call)
+				if err != nil {
+					var apiErr *APIError
+					if errors.As(err, &apiErr) {
+						return apiErr
+					}
 					return err
 				}
-				committedCalls = append(committedCalls, call)
+				if !outcome.OK {
+					return outcomeToAPIError(outcome)
+				}
+				if didCommit {
+					committedCalls = append(committedCalls, call)
+				}
 				processed++
 				continue
 			}
@@ -597,6 +789,9 @@ func (rt *Router) applyMixedBatch(ctx context.Context, principal Principal, batc
 	}
 	if err != nil {
 		return BatchResult{}, err
+	}
+	if isMemStore && staged != nil {
+		memStore.commitStaged(staged.staged)
 	}
 	if postCommit != nil {
 		postCommit(ctx, principal, batch)
@@ -648,19 +843,65 @@ func (rt *Router) serveQueuedBatch(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid_json", "invalid batch payload", nil)
 		return
 	}
-	outcomes := make([]CallOutcome, len(env.Calls))
-	committed := make([]QueuedCall, 0, len(env.Calls))
+	if env.Calls == nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_batch", "calls is required", nil)
+		return
+	}
+	for i := range env.Calls {
+		call := &env.Calls[i]
+		call.ID = strings.TrimSpace(call.ID)
+		call.Name = strings.TrimSpace(call.Name)
+		if call.ID == "" || call.Name == "" {
+			writeJSONError(w, http.StatusBadRequest, "invalid_call", fmt.Sprintf("call[%d] requires id and name", i), nil)
+			return
+		}
+	}
+
+	memStore, isMemStore := rt.cfg.Receipts.(*MemoryReceiptStore)
+	if isMemStore {
+		receiptIDs := make([]string, 0, len(env.Calls))
+		for _, call := range env.Calls {
+			receiptIDs = append(receiptIDs, principal.UserID+":"+call.ID)
+		}
+		unlock, lockErr := memStore.lockIDs(r.Context(), receiptIDs)
+		if lockErr != nil {
+			writeError(w, lockErr)
+			return
+		}
+		defer unlock()
+	}
+
+	var outcomes []CallOutcome
+	var committed []QueuedCall
+	var encoded []byte
+	var staged *stagedReceiptStore
 
 	run := func(txCtx context.Context) error {
+		outcomes = make([]CallOutcome, len(env.Calls))
+		committed = committed[:0]
+		encoded = nil
+		store := rt.cfg.Receipts
+		if isMemStore {
+			staged = &stagedReceiptStore{
+				base:   memStore,
+				staged: make(map[string]MutationReceipt),
+			}
+			store = staged
+		}
 		for i, call := range env.Calls {
-			outcome, didCommit, err := rt.executeIdempotentInTx(txCtx, principal, call)
-			if err != nil {
-				return err
+			outcome, didCommit, callErr := rt.executeIdempotentInTx(txCtx, store, principal, call)
+			if callErr != nil {
+				return callErr
 			}
 			outcomes[i] = outcome
 			if didCommit {
 				committed = append(committed, call)
 			}
+		}
+		var marshalErr error
+		encoded, marshalErr = json.Marshal(map[string]any{"outcomes": outcomes})
+		if marshalErr != nil {
+			return fmt.Errorf("powersync: encode batch outcomes: %w", marshalErr)
 		}
 		return nil
 	}
@@ -674,26 +915,66 @@ func (rt *Router) serveQueuedBatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	if isMemStore && staged != nil {
+		memStore.commitStaged(staged.staged)
+	}
 	if rt.cfg.OnMethodCommitted != nil {
 		for _, c := range committed {
 			rt.cfg.OnMethodCommitted(r.Context(), principal, c.Name, c.Args)
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"outcomes": outcomes})
+	writeRawJSON(w, http.StatusOK, encoded)
 }
 
 func (rt *Router) serveIdempotentCall(w http.ResponseWriter, r *http.Request, principal Principal, body []byte) {
 	var call QueuedCall
-	if err := json.Unmarshal(body, &call); err != nil || strings.TrimSpace(call.ID) == "" || strings.TrimSpace(call.Name) == "" {
+	if err := json.Unmarshal(body, &call); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid_upload", "upload requires non-empty id and name", nil)
 		return
 	}
+	call.ID = strings.TrimSpace(call.ID)
+	call.Name = strings.TrimSpace(call.Name)
+	if call.ID == "" || call.Name == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid_upload", "upload requires non-empty id and name", nil)
+		return
+	}
+
+	memStore, isMemStore := rt.cfg.Receipts.(*MemoryReceiptStore)
+	if isMemStore {
+		unlock, lockErr := memStore.lockIDs(r.Context(), []string{principal.UserID + ":" + call.ID})
+		if lockErr != nil {
+			writeError(w, lockErr)
+			return
+		}
+		defer unlock()
+	}
+
 	var outcome CallOutcome
 	var didCommit bool
+	var encoded []byte
+	var staged *stagedReceiptStore
 	run := func(txCtx context.Context) error {
+		outcome = CallOutcome{}
+		didCommit = false
+		encoded = nil
+		store := rt.cfg.Receipts
+		if isMemStore {
+			staged = &stagedReceiptStore{
+				base:   memStore,
+				staged: make(map[string]MutationReceipt),
+			}
+			store = staged
+		}
 		var err error
-		outcome, didCommit, err = rt.executeIdempotentInTx(txCtx, principal, call)
-		return err
+		outcome, didCommit, err = rt.executeIdempotentInTx(txCtx, store, principal, call)
+		if err != nil {
+			return err
+		}
+		encoded, err = json.Marshal(map[string]any{"outcome": outcome})
+		if err != nil {
+			return fmt.Errorf("powersync: encode call outcome: %w", err)
+		}
+		return nil
 	}
 	var err error
 	if rt.cfg.TxHook != nil {
@@ -702,16 +983,24 @@ func (rt *Router) serveIdempotentCall(w http.ResponseWriter, r *http.Request, pr
 		err = run(r.Context())
 	}
 	if err != nil {
+		var permErr *permanentCallError
+		if errors.As(err, &permErr) {
+			writeJSON(w, http.StatusOK, map[string]any{"outcome": permErr.outcome})
+			return
+		}
 		writeError(w, err)
 		return
+	}
+	if isMemStore && staged != nil {
+		memStore.commitStaged(staged.staged)
 	}
 	if didCommit && rt.cfg.OnMethodCommitted != nil {
 		rt.cfg.OnMethodCommitted(r.Context(), principal, call.Name, call.Args)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"outcome": outcome})
+	writeRawJSON(w, http.StatusOK, encoded)
 }
 
-func (rt *Router) executeIdempotentInTx(ctx context.Context, principal Principal, call QueuedCall) (CallOutcome, bool, error) {
+func (rt *Router) executeIdempotentInTx(ctx context.Context, store ReceiptStore, principal Principal, call QueuedCall) (CallOutcome, bool, error) {
 	spec, exists := rt.getMethod(call.Name)
 	if !exists || spec.Kind != MethodKindMutator {
 		return CallOutcome{
@@ -731,8 +1020,8 @@ func (rt *Router) executeIdempotentInTx(ctx context.Context, principal Principal
 	fp := fingerprintCall(call.Name, args)
 	receiptID := principal.UserID + ":" + call.ID
 
-	if rt.cfg.Receipts != nil && call.ID != "" {
-		existing, found, err := rt.cfg.Receipts.Get(ctx, receiptID)
+	if store != nil && call.ID != "" {
+		existing, found, err := store.Get(ctx, receiptID)
 		if err != nil {
 			return CallOutcome{}, false, err
 		}
@@ -745,7 +1034,9 @@ func (rt *Router) executeIdempotentInTx(ctx context.Context, principal Principal
 				}, false, nil
 			}
 			var saved CallOutcome
-			if err := json.Unmarshal(existing.Outcome, &saved); err != nil {
+			dec := json.NewDecoder(bytes.NewReader(existing.Outcome))
+			dec.UseNumber()
+			if err := dec.Decode(&saved); err != nil {
 				return CallOutcome{}, false, fmt.Errorf("powersync: decode stored receipt: %w", err)
 			}
 			return saved, false, nil
@@ -753,26 +1044,25 @@ func (rt *Router) executeIdempotentInTx(ctx context.Context, principal Principal
 	}
 
 	res, err := spec.Handler(ctx, principal, args)
-	var outcome CallOutcome
-	didCommit := false
 	if err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500 && apiErr.Status != http.StatusTooManyRequests {
-			outcome = CallOutcome{OK: false, Code: apiErr.Code, Error: apiErr.Message}
-		} else {
-			return CallOutcome{}, false, err
+			return CallOutcome{}, false, &permanentCallError{
+				outcome: CallOutcome{OK: false, Code: apiErr.Code, Error: apiErr.Message},
+				apiErr:  apiErr,
+			}
 		}
-	} else {
-		outcome = CallOutcome{OK: true, Result: res}
-		didCommit = true
+		return CallOutcome{}, false, err
 	}
 
-	if rt.cfg.Receipts != nil && call.ID != "" {
-		encoded, err := json.Marshal(outcome)
-		if err != nil {
-			return CallOutcome{}, false, err
-		}
-		if err := rt.cfg.Receipts.Put(ctx, MutationReceipt{
+	outcome := CallOutcome{OK: true, Result: res}
+	encoded, err := json.Marshal(outcome)
+	if err != nil {
+		return CallOutcome{}, false, fmt.Errorf("powersync: encode call outcome: %w", err)
+	}
+
+	if store != nil && call.ID != "" {
+		if err := store.Put(ctx, MutationReceipt{
 			ID:          receiptID,
 			OwnerID:     principal.UserID,
 			Fingerprint: fp,
@@ -781,18 +1071,20 @@ func (rt *Router) executeIdempotentInTx(ctx context.Context, principal Principal
 			return CallOutcome{}, false, err
 		}
 	}
-	return outcome, didCommit, nil
+	return outcome, true, nil
 }
 
-func (rt *Router) invokeQueuedCallInTx(ctx context.Context, principal Principal, call QueuedCall) (any, error) {
-	spec, exists := rt.getMethod(call.Name)
-	if !exists {
-		return nil, NewAPIError(http.StatusNotFound, "unknown_method", fmt.Sprintf("unknown method: %s", call.Name))
+func outcomeToAPIError(outcome CallOutcome) *APIError {
+	status := http.StatusBadRequest
+	switch outcome.Code {
+	case "unknown_method":
+		status = http.StatusNotFound
+	case "method_forbidden":
+		status = http.StatusForbidden
+	case "receipt_conflict":
+		status = http.StatusConflict
 	}
-	if principal.IsAPIKey && !spec.ExposeAPIKey {
-		return nil, NewAPIError(http.StatusForbidden, "method_forbidden", fmt.Sprintf("%s is not available to API keys", call.Name))
-	}
-	return spec.Handler(ctx, principal, normalizeJSONArgs(call.Args))
+	return NewAPIError(status, outcome.Code, outcome.Error)
 }
 
 func (rt *Router) authenticateAndGuardUser(w http.ResponseWriter, r *http.Request) (Principal, bool) {
@@ -831,9 +1123,17 @@ func (rt *Router) getMethod(name string) (MethodSpec, bool) {
 	return spec, ok
 }
 
+func isAPICallEntry(e CrudEntry) bool {
+	if strings.TrimSpace(e.Table) != "api_calls" {
+		return false
+	}
+	op, err := ParseOp(string(e.Op))
+	return err == nil && op == OpPut
+}
+
 func batchHasAPICalls(batch CrudBatch) bool {
 	for _, e := range batch.Batch {
-		if e.Table == "api_calls" && e.Op == OpPut {
+		if isAPICallEntry(e) {
 			return true
 		}
 	}
@@ -865,7 +1165,7 @@ func parseAPICallEntry(entry CrudEntry) (QueuedCall, error) {
 		}
 	}
 	return QueuedCall{
-		ID:   entry.ID,
+		ID:   strings.TrimSpace(entry.ID),
 		Name: wire.Name,
 		Args: normalizeJSONArgs(args),
 	}, nil
@@ -895,7 +1195,9 @@ func normalizeJSONArgs(raw json.RawMessage) json.RawMessage {
 
 func fingerprintCall(name string, args json.RawMessage) string {
 	var canonical any
-	if err := json.Unmarshal(args, &canonical); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(args))
+	dec.UseNumber()
+	if err := dec.Decode(&canonical); err != nil {
 		canonical = string(args)
 	}
 	payload, _ := json.Marshal(struct {
@@ -974,6 +1276,10 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 		http.Error(w, `{"error":"json encode error"}`, http.StatusInternalServerError)
 		return
 	}
+	writeRawJSON(w, status, body)
+}
+
+func writeRawJSON(w http.ResponseWriter, status int, body []byte) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
